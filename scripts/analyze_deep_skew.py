@@ -14,11 +14,57 @@ from pathlib import Path
 
 import numpy as np
 import pandas as pd
+from scipy.stats import norm
 
-from scripts.analyze_skew import DEFAULT_SHRUG_DIR, gini, read_dta_from_zip, skew_stats
+from scripts.analyze_skew import (
+    DEFAULT_SHRUG_DIR,
+    STATE_NAMES,
+    gini,
+    read_dta_from_zip,
+    skew_stats,
+)
 
 # Natural biological benchmark (~105 boys per 100 girls -> ~952 girls per 1,000 boys)
 NATURAL_F_PER_M = 1000.0 / 1050.0
+# Conservative lower biological bound (~107 boys/100 girls -> 934.6 girls/1,000 boys)
+CONSERVATIVE_P_GIRL = 100.0 / 207.0
+
+ALL_STATES: dict[str, str] = {
+    **STATE_NAMES,
+    "04": "Chandigarh",
+    "07": "Delhi",
+    "11": "Sikkim",
+    "12": "Arunachal Pradesh",
+    "13": "Nagaland",
+    "14": "Manipur",
+    "15": "Mizoram",
+    "16": "Tripura",
+    "17": "Meghalaya",
+    "25": "Daman & Diu",
+    "26": "Dadra & Nagar Haveli",
+    "30": "Goa",
+    "31": "Lakshadweep",
+    "34": "Puducherry",
+    "35": "Andaman & Nicobar",
+}
+
+
+def _bh_fdr_abnormal_csr(
+    m_06: np.ndarray, f_06: np.ndarray, alpha: float = 0.01
+) -> np.ndarray:
+    """One-sided binomial z-test against conservative 935/1000 null with BH FDR."""
+    n = m_06 + f_06
+    denom = np.sqrt(
+        np.maximum(n * CONSERVATIVE_P_GIRL * (1.0 - CONSERVATIVE_P_GIRL), 1e-9)
+    )
+    z = np.where(n > 0, (f_06 - n * CONSERVATIVE_P_GIRL) / denom, 0.0)
+    pvals = norm.cdf(z)
+    order = np.argsort(pvals)
+    passed = pvals[order] <= alpha * np.arange(1, len(pvals) + 1) / len(pvals)
+    sig = np.zeros(len(pvals), dtype=bool)
+    if passed.any():
+        sig[order[: int(np.where(passed)[0][-1]) + 1]] = True
+    return sig
 
 
 def _level_stats(
@@ -98,7 +144,7 @@ def run_deep_analysis(shrug_dir: Path, out_dir: Path) -> None:
             shrug_dir,
             "shrug-pca11-dta.zip",
             "pc11_pca_clean_pc11subdist.dta",
-            ["pc11_subdistrict_id", *pca_cols],
+            ["pc11_state_id", "pc11_subdistrict_id", *pca_cols],
         )
     )
     dist = _prep_pca(
@@ -161,33 +207,75 @@ def run_deep_analysis(shrug_dir: Path, out_dir: Path) -> None:
         ml_rows.append(_level_stats(dist, col, "District", metric_label))
     pd.DataFrame(ml_rows).to_csv(out_dir / "multilevel_skew_2011.csv", index=False)
 
-    # 3. Acute Child Sex Ratio (<850 girls per 1,000 boys) at Block & District levels
+    # 3. FDR-controlled abnormal Child Sex Ratio (vs. conservative 935/1000 null)
     mg_rows = []
     for level_name, frame in [
         ("District (all)", dist),
         ("Subdistrict / Block (all)", subdist),
-        ("Village (rural, m_06 >= 50)", vil[vil["pc11_pca_m_06"] >= 50]),
+        ("Village (rural, all)", vil),
     ]:
-        acute = frame[frame["csr_06"] < 850]
-        tot_mg = float(frame["missing_girls_06"].sum())
-        acute_mg = float(acute["missing_girls_06"].sum())
-        st_all = skew_stats(frame["missing_girls_06"].to_numpy())
+        m = frame["pc11_pca_m_06"].to_numpy(dtype=float)
+        f = frame["pc11_pca_f_06"].to_numpy(dtype=float)
+        valid = (m + f) > 0
+        sig = _bh_fdr_abnormal_csr(m[valid], f[valid], alpha=0.01)
+        mg_raw = np.maximum(0.0, NATURAL_F_PER_M * m[valid] - f[valid])
+        mg_sig = np.where(sig, mg_raw, 0.0)
+        st_sig = skew_stats(mg_sig)
         mg_rows.append(
             {
                 "level": level_name,
-                "n_units": len(frame),
-                "total_missing_girls_k": tot_mg / 1e3,
-                "units_for_50pct_missing": int(st_all["n_for_50"]),
-                "pct_units_for_50pct": st_all["pct_for_50"],
-                "gini": st_all["gini"],
-                "acute_units_csr_lt_850": len(acute),
-                "pct_units_csr_lt_850": 100.0 * len(acute) / len(frame),
-                "share_missing_in_acute_units": (
-                    acute_mg / tot_mg if tot_mg > 0 else np.nan
-                ),
+                "n_units": int(valid.sum()),
+                "sig_units_fdr1pct": int(sig.sum()),
+                "pct_sig_units": 100.0 * float(sig.mean()),
+                "raw_missing_girls_m": float(mg_raw.sum() / 1e6),
+                "confirmed_missing_girls_m": float(mg_sig.sum() / 1e6),
+                "units_for_50pct_confirmed": int(st_sig["n_for_50"]),
+                "pct_units_for_50pct_confirmed": st_sig["pct_for_50"],
+                "gini_confirmed": st_sig["gini"],
             }
         )
     pd.DataFrame(mg_rows).to_csv(out_dir / "missing_girls_skew_2011.csv", index=False)
+
+    # 3b. State-level hotspot breakdown for confirmed missing girls (Block FDR < 1%)
+    sub_m = subdist["pc11_pca_m_06"].to_numpy(dtype=float)
+    sub_f = subdist["pc11_pca_f_06"].to_numpy(dtype=float)
+    sub_sig = _bh_fdr_abnormal_csr(sub_m, sub_f, alpha=0.01)
+    sub_df = subdist.copy()
+    sub_df["sig"] = sub_sig
+    sub_df["mg_sig"] = np.where(sub_sig, sub_df["missing_girls_06"], 0.0)
+    sub_df["state"] = (
+        sub_df["pc11_state_id"].map(ALL_STATES).fillna(sub_df["pc11_state_id"])
+    )
+    sub_sorted = sub_df.sort_values("mg_sig", ascending=False).reset_index(drop=True)
+    n50_blocks = int(
+        np.searchsorted(
+            np.cumsum(sub_sorted["mg_sig"].to_numpy()) / sub_sorted["mg_sig"].sum(),
+            0.50,
+        )
+        + 1
+    )
+    top_blocks = sub_sorted.iloc[:n50_blocks]
+    mg_state = (
+        sub_df.groupby("state")
+        .agg(
+            blocks=("sig", "size"),
+            sig_blocks=("sig", "sum"),
+            confirmed_missing_k=("mg_sig", lambda x: float(x.sum() / 1e3)),
+        )
+        .reset_index()
+    )
+    top_counts = top_blocks.groupby("state").size().rename("in_top50pct_blocks")
+    mg_state = mg_state.merge(top_counts, on="state", how="left")
+    mg_state["in_top50pct_blocks"] = (
+        mg_state["in_top50pct_blocks"].fillna(0).astype(int)
+    )
+    mg_state["pct_sig_blocks"] = 100.0 * mg_state["sig_blocks"] / mg_state["blocks"]
+    mg_state["share_natl_confirmed"] = (
+        100.0 * mg_state["confirmed_missing_k"] / mg_state["confirmed_missing_k"].sum()
+    )
+    mg_state.sort_values("confirmed_missing_k", ascending=False).to_csv(
+        out_dir / "state_hotspots_missing_girls.csv", index=False
+    )
 
     # 4. Geographic Area & Population Density Skew (VD 2011)
     vd_area = read_dta_from_zip(
