@@ -4,6 +4,7 @@ all: analyze figures test
 
 analyze:
 	python3 scripts/analyze_skew.py
+	PYTHONPATH=. python3 scripts/analyze_deep_skew.py
 
 figures:
 	MPLCONFIGDIR=/tmp python3 scripts/make_figures.py

@@ -110,7 +110,33 @@ def main() -> None:
     fig.savefig(FIGS / "public_goods_deficit_skew.png", dpi=160)
     plt.close(fig)
 
-    print(f"Wrote 3 figures to {FIGS}")
+    # 4. Multi-level concentration: Village vs. Block vs. District (% units -> 50%)
+    ml = pd.read_csv(RESULTS / "multilevel_skew_2011.csv")
+    piv = ml.pivot(index="metric", columns="level", values="pct_units_for_50pct")
+    order = [
+        "Scheduled Tribes",
+        "Excess Missing Girls (0-6)",
+        "Scheduled Castes",
+        "Total Population",
+        "7+ Female Illiterates",
+    ]
+    piv = piv.loc[order, ["Village (rural)", "Subdistrict / Block", "District"]]
+    ax = piv.plot(
+        kind="barh",
+        figsize=(8.8, 5.0),
+        color=["#264653", "#2a9d8f", "#e76f51"],
+        width=0.72,
+    )
+    ax.set_xlabel("% of Geographic Units Needed to Reach 50% of National Total")
+    ax.set_title("Targeting Leverage by Administrative Level (2011 Census)")
+    ax.grid(axis="x", linestyle=":", alpha=0.5)
+    ax.legend(title="Level", loc="lower right")
+    fig = ax.get_figure()
+    fig.tight_layout()
+    fig.savefig(FIGS / "multilevel_skew.png", dpi=160)
+    plt.close(fig)
+
+    print(f"Wrote 4 figures to {FIGS}")
 
 
 if __name__ == "__main__":
